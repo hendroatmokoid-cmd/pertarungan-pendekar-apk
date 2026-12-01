@@ -11,6 +11,7 @@ import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.os.Build;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -115,14 +116,24 @@ public final class NativeGameView extends SurfaceView implements SurfaceHolder.C
     private boolean holdLeft = false, holdRight = false, holdGuard = false;
     private int lastW = 0, lastH = 0;
 
-    // Reusable Paints & Rects (zero GC allocation per frame!)
+    // Reusable Paints, Rects & Pre-Baked Caches (ZERO GC allocations per frame!)
+    private static final float[] PILLAR_XS = {125f, 1155f};
     private final Paint pFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pTxt = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pBmp = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Paint pGlow = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Path mtnPath = new Path();
     private final Rect srcRect = new Rect();
     private final RectF dstRect = new RectF();
+
+    private Bitmap bgCache;
+    private int bgCacheW = -1, bgCacheH = -1, bgCacheStage = -1;
+    private final Bitmap glowGoldBmp = WuxiaBarRenderer.makeGlowBitmap(0xFFFDE047);
+    private final Bitmap glowOrangeBmp = WuxiaBarRenderer.makeGlowBitmap(0xFFFB923C);
+    private final Bitmap glowCyanBmp = WuxiaBarRenderer.makeGlowBitmap(0xFF38BDF8);
+    private LinearGradient centerClockGrad;
+    private float centerClockGradH = -1f;
 
     public NativeGameView(Context ctx, AssetStore assets, AudioEngine audio,
                           GameModels.GameConfig cfg, GameModels.TestLabConfig testCfg,
@@ -144,7 +155,7 @@ public final class NativeGameView extends SurfaceView implements SurfaceHolder.C
     public void setMenuHero(String heroId) {
         this.selP1 = heroId;
         GameModels.HeroDef h = GameModels.findHero(heroId);
-        assets.ensureHeroLoaded(h.folder);
+        assets.pinActiveHeroes(h.folder, "");
     }
 
     public synchronized void startGame(String mode, String p1Id, String p2Id) {
@@ -209,8 +220,7 @@ public final class NativeGameView extends SurfaceView implements SurfaceHolder.C
                 : ("tournament".equals(gameMode) ? tournOrder.get(stageIdx % tournOrder.size()) : selP2);
         GameModels.HeroDef d2 = GameModels.findHero(oppId);
 
-        assets.ensureHeroLoaded(d1.folder);
-        assets.ensureHeroLoaded(d2.folder);
+        assets.pinActiveHeroes(d1.folder, d2.folder);
 
         float diffMul = "easy".equals(cfg.difficulty) ? 0.78f : ("hard".equals(cfg.difficulty) ? 1.24f : 1.0f);
         float aiScale = isAiTest ? 1.0f : (("tournament".equals(gameMode) ? (0.86f + stageIdx * 0.14f) : 1.0f) * diffMul);
@@ -732,13 +742,19 @@ public final class NativeGameView extends SurfaceView implements SurfaceHolder.C
         float vL = -ox / sc - 40f, vR = (W - ox) / sc + 40f;
         float vT = -oy / sc - 40f, vB = (H - oy) / sc + 40f;
 
-        c.save();
+        // 1) Blit Pre-Baked Full-Bleed Static Arena Background (0.1ms GPU copy, ZERO shaders/paths!)
+        ensureBgCache(W, H, stageIdx % GameModels.STAGES.length, sc, ox, oy, vL, vR, vT, vB);
         float shX = (state != STATE_MENU && shake > 0.2f) ? ((float) Math.random() - 0.5f) * shake * 2f : 0f;
         float shY = (state != STATE_MENU && shake > 0.2f) ? ((float) Math.random() - 0.5f) * shake * 2f : 0f;
+        if (bgCache != null && !bgCache.isRecycled()) {
+            c.drawBitmap(bgCache, shX, shY, null);
+        }
+
+        c.save();
         c.translate(ox + shX, oy + shY);
         c.scale(sc, sc);
 
-        drawArenaScene(c, vL, vR, vT, vB);
+        drawDynamicArenaLayer(c, vL, vR, vT, vB);
 
         if (state == STATE_MENU) {
             // Live Animated Hero Showcase Pedestal on the Left Third of Screen!
@@ -765,11 +781,11 @@ public final class NativeGameView extends SurfaceView implements SurfaceHolder.C
         if (p2 != null) drawFighter(c, p2);
         if (p1 != null) drawFighter(c, p1);
 
-        // Projectiles with glowing core
+        // Projectiles with pre-baked glow bitmap (ZERO RadialGradient alloc!)
+        pGlow.setAlpha(185);
         for (Proj pr : projectiles) {
-            pFill.setShader(new RadialGradient(pr.x, pr.y, pr.r * 1.9f, pr.col, 0x00000000, Shader.TileMode.CLAMP));
-            c.drawCircle(pr.x, pr.y, pr.r * 1.9f, pFill);
-            pFill.setShader(null);
+            dstRect.set(pr.x - pr.r * 2f, pr.y - pr.r * 2f, pr.x + pr.r * 2f, pr.y + pr.r * 2f);
+            c.drawBitmap("mag".equals(pr.type) ? glowCyanBmp : glowGoldBmp, null, dstRect, pGlow);
             pFill.setColor(pr.col); c.drawCircle(pr.x, pr.y, pr.r, pFill);
             pFill.setColor(0xFFFFFFFF); c.drawCircle(pr.x, pr.y, pr.r * 0.45f, pFill);
         }
@@ -810,73 +826,76 @@ public final class NativeGameView extends SurfaceView implements SurfaceHolder.C
         drawNativeHud(c, W, H);
     }
 
-    private void drawArenaScene(Canvas c, float vL, float vR, float vT, float vB) {
-        GameModels.StageTheme stg = GameModels.STAGES[stageIdx % GameModels.STAGES.length];
-        float vW = vR - vL, vH = vB - vT;
+    /** Pre-bake static Wuxia arena into an RGB_565 Bitmap ONCE per stage/size (huge thermal win!) */
+    private void ensureBgCache(int W, int H, int stgIdx, float sc, float ox, float oy,
+                               float vL, float vR, float vT, float vB) {
+        if (bgCache != null && !bgCache.isRecycled() && bgCacheW == W && bgCacheH == H && bgCacheStage == stgIdx) {
+            return;
+        }
+        if (bgCache != null && !bgCache.isRecycled()) bgCache.recycle();
+        bgCacheW = W; bgCacheH = H; bgCacheStage = stgIdx;
+        bgCache = Bitmap.createBitmap(W, H, Bitmap.Config.RGB_565);
+        Canvas bc = new Canvas(bgCache);
+        bc.translate(ox, oy);
+        bc.scale(sc, sc);
+
+        GameModels.StageTheme stg = GameModels.STAGES[stgIdx];
+        float vW = vR - vL;
 
         // 1) Full-Bleed Sky Gradient
         pFill.setShader(new LinearGradient(0, vT, 0, GROUND_Y, stg.sky1, stg.sky2, Shader.TileMode.CLAMP));
-        c.drawRect(vL, vT, vR, vB, pFill);
+        bc.drawRect(vL, vT, vR, vB, pFill);
         pFill.setShader(null);
 
-        // Twinkling Stars
+        // Static Starfield
         for (int i = 0; i < 24; i++) {
-            float sx = vL + ((i * 173 + stageIdx * 97) % Math.max(100, (int) vW));
+            float sx = vL + ((i * 173 + stgIdx * 97) % Math.max(100, (int) vW));
             float sy = vT + 20f + ((i * 53) % 210);
-            int a = (int) ((0.16f + 0.26f * Math.abs(Math.sin(clock * 1.5f + i))) * 255);
-            pFill.setColor(Color.argb(a, 255, 255, 255));
-            c.drawRect(sx, sy, sx + 3f, sy + 3f, pFill);
+            pFill.setColor(0x58FFFFFF);
+            bc.drawRect(sx, sy, sx + 3f, sy + 3f, pFill);
         }
 
         // 2) Radiant Sun / Moon with Halo
         int haloC = Color.argb(95, Color.red(stg.accent), Color.green(stg.accent), Color.blue(stg.accent));
         pFill.setShader(new RadialGradient(STAGE_W * 0.5f, 210f, 220f, haloC, 0x00000000, Shader.TileMode.CLAMP));
-        c.drawCircle(STAGE_W * 0.5f, 210f, 220f, pFill);
+        bc.drawCircle(STAGE_W * 0.5f, 210f, 220f, pFill);
         pFill.setShader(null);
         pFill.setColor(Color.argb(230, Color.red(stg.accent), Color.green(stg.accent), Color.blue(stg.accent)));
-        c.drawCircle(STAGE_W * 0.5f, 210f, 74f, pFill);
+        bc.drawCircle(STAGE_W * 0.5f, 210f, 74f, pFill);
 
         // 3) Back Parallax Mountain Layer
         mtnPath.reset();
         mtnPath.moveTo(vL, GROUND_Y);
         for (float x = (float) Math.floor(vL / 140f) * 140f; x <= vR + 140f; x += 140f) {
-            float y = 315f + (float) Math.sin(x * 0.007 + stageIdx * 1.7) * 72f + (float) Math.cos(x * 0.015) * 26f;
+            float y = 315f + (float) Math.sin(x * 0.007 + stgIdx * 1.7) * 72f + (float) Math.cos(x * 0.015) * 26f;
             mtnPath.lineTo(x, y);
         }
         mtnPath.lineTo(vR + 140f, GROUND_Y); mtnPath.close();
-        pFill.setColor(stg.mtnBack); c.drawPath(mtnPath, pFill);
+        pFill.setColor(stg.mtnBack); bc.drawPath(mtnPath, pFill);
 
         // 4) Foreground Mountain Silhouette
         mtnPath.reset();
         mtnPath.moveTo(vL, GROUND_Y);
         for (float x = (float) Math.floor(vL / 120f) * 120f; x <= vR + 120f; x += 120f) {
-            mtnPath.lineTo(x, 405f + (float) Math.sin(x * 0.011 + stageIdx) * 76f);
+            mtnPath.lineTo(x, 405f + (float) Math.sin(x * 0.011 + stgIdx) * 76f);
         }
         mtnPath.lineTo(vR + 120f, GROUND_Y); mtnPath.close();
-        pFill.setColor(stg.mtnFront); c.drawPath(mtnPath, pFill);
+        pFill.setColor(stg.mtnFront); bc.drawPath(mtnPath, pFill);
 
         // Horizon Mist Band
         int mistC = Color.argb(72, Color.red(stg.sky2), Color.green(stg.sky2), Color.blue(stg.sky2));
         pFill.setShader(new LinearGradient(0, GROUND_Y - 120f, 0, GROUND_Y, 0x00000000, mistC, Shader.TileMode.CLAMP));
-        c.drawRect(vL, GROUND_Y - 120f, vR, GROUND_Y, pFill);
+        bc.drawRect(vL, GROUND_Y - 120f, vR, GROUND_Y, pFill);
         pFill.setShader(null);
 
-        // 5) Ornate Wuxia Temple Pillars + Swaying Lanterns
-        for (float px : new float[]{125f, 1155f}) {
+        // 5) Ornate Wuxia Temple Pillars
+        for (float px : PILLAR_XS) {
             pFill.setColor(0xB80A0C16);
-            c.drawRect(px - 22f, 225f, px + 22f, GROUND_Y, pFill);
+            bc.drawRect(px - 22f, 225f, px + 22f, GROUND_Y, pFill);
             mtnPath.reset();
             mtnPath.moveTo(px - 68f, 232f); mtnPath.lineTo(px - 44f, 206f);
             mtnPath.lineTo(px + 44f, 206f); mtnPath.lineTo(px + 68f, 232f);
-            mtnPath.close(); c.drawPath(mtnPath, pFill);
-
-            float sway = (float) Math.sin(clock * 2.2f + px) * 3.5f;
-            int lgC = Color.argb(65, Color.red(stg.accent), Color.green(stg.accent), Color.blue(stg.accent));
-            pFill.setShader(new RadialGradient(px + sway, 266f, 36f, lgC, 0x00000000, Shader.TileMode.CLAMP));
-            c.drawCircle(px + sway, 266f, 36f, pFill);
-            pFill.setShader(null);
-            pFill.setColor(stg.accent);
-            c.drawOval(px + sway - 9f, 253f, px + sway + 9f, 279f, pFill);
+            mtnPath.close(); bc.drawPath(mtnPath, pFill);
         }
 
         // 6) Full-Bleed Stone Dojo Floor + Perspective Seams
@@ -884,19 +903,35 @@ public final class NativeGameView extends SurfaceView implements SurfaceHolder.C
         pFill.setShader(new LinearGradient(0, GROUND_Y - 22f, 0, floorBot,
                 new int[]{stg.floorTop, 0xFF141824, 0xFF070910},
                 new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
-        c.drawRect(vL, GROUND_Y - 22f, vR, floorBot, pFill);
+        bc.drawRect(vL, GROUND_Y - 22f, vR, floorBot, pFill);
         pFill.setShader(null);
 
         pStroke.setColor(0x14FFFFFF); pStroke.setStrokeWidth(2f);
         for (float x = (float) Math.floor(vL / 140f) * 140f; x <= vR + 140f; x += 140f) {
-            c.drawLine(x, GROUND_Y - 22f, x + (x - STAGE_W * 0.5f) * 0.32f, floorBot, pStroke);
+            bc.drawLine(x, GROUND_Y - 22f, x + (x - STAGE_W * 0.5f) * 0.32f, floorBot, pStroke);
         }
         pStroke.setColor(Color.argb(145, Color.red(stg.accent), Color.green(stg.accent), Color.blue(stg.accent)));
         pStroke.setStrokeWidth(3f);
-        c.drawLine(vL, GROUND_Y - 22f, vR, GROUND_Y - 22f, pStroke);
+        bc.drawLine(vL, GROUND_Y - 22f, vR, GROUND_Y - 22f, pStroke);
+    }
 
-        // 7) Ambient Drifting Embers / Fireflies
-        int ambCount = cfg.highParticles ? 20 : 6;
+    /** Lightweight dynamic arena accents only (ZERO Shader allocations!) */
+    private void drawDynamicArenaLayer(Canvas c, float vL, float vR, float vT, float vB) {
+        GameModels.StageTheme stg = GameModels.STAGES[stageIdx % GameModels.STAGES.length];
+        float vW = vR - vL;
+
+        // Swaying temple lanterns with pre-baked glow bitmap
+        pGlow.setAlpha(115);
+        for (float px : PILLAR_XS) {
+            float sway = (float) Math.sin(clock * 2.2f + px) * 3.5f;
+            dstRect.set(px + sway - 36f, 230f, px + sway + 36f, 302f);
+            c.drawBitmap(glowOrangeBmp, null, dstRect, pGlow);
+            pFill.setColor(stg.accent);
+            c.drawOval(px + sway - 9f, 253f, px + sway + 9f, 279f, pFill);
+        }
+
+        // Ambient Drifting Embers / Fireflies
+        int ambCount = cfg.highParticles ? 14 : 5;
         for (int i = 0; i < ambCount; i++) {
             float rawX = (i * 197f + clock * (22f + (i % 4) * 9f)) % (vW + 40f);
             if (rawX < 0) rawX += (vW + 40f);
@@ -907,7 +942,7 @@ public final class NativeGameView extends SurfaceView implements SurfaceHolder.C
             c.drawCircle(px, py, 2.8f + (i % 3), pFill);
         }
 
-        // 8) Full-Screen Ulti Dim Flash
+        // Full-Screen Ulti Dim Flash
         if (ultFlash > 0f) {
             int a = (int) (Math.min(0.62f, ultFlash * 1.1f) * 255);
             pFill.setColor(Color.argb(a, 4, 6, 18));
@@ -959,10 +994,14 @@ public final class NativeGameView extends SurfaceView implements SurfaceHolder.C
         drawFighterHudPanel(c, p1, padX, topY, sideW, dp, false);
         drawFighterHudPanel(c, p2, W - padX - sideW, topY, sideW, dp, true);
 
-        // Center Stage / Timer / Gold Crest
+        // Center Stage / Timer / Gold Crest (cached gradient, ZERO per-frame allocation!)
         float cx = W * 0.5f;
         dstRect.set(cx - centerW * 0.5f, topY, cx + centerW * 0.5f, topY + 64f * dp);
-        pFill.setShader(new LinearGradient(0, dstRect.top, 0, dstRect.bottom, 0xEA121A32, 0xF0080C18, Shader.TileMode.CLAMP));
+        if (centerClockGrad == null || Math.abs(centerClockGradH - dstRect.bottom) > 1f) {
+            centerClockGradH = dstRect.bottom;
+            centerClockGrad = new LinearGradient(0, dstRect.top, 0, dstRect.bottom, 0xEA121A32, 0xF0080C18, Shader.TileMode.CLAMP);
+        }
+        pFill.setShader(centerClockGrad);
         c.drawRoundRect(dstRect, 12f * dp, 12f * dp, pFill);
         pFill.setShader(null);
         pStroke.setColor(0x99F59E0B); pStroke.setStrokeWidth(1.8f * dp);
@@ -1150,10 +1189,10 @@ public final class NativeGameView extends SurfaceView implements SurfaceHolder.C
 
             if (b.isCircle) {
                 if (ultGlow) {
-                    int ga = (int) (75 + 75 * Math.sin(clock * 6f));
-                    pFill.setShader(new RadialGradient(b.cx, b.cy, b.r * 1.45f, Color.argb(ga, 253, 224, 71), 0x00000000, Shader.TileMode.CLAMP));
-                    c.drawCircle(b.cx, b.cy, b.r * 1.45f, pFill);
-                    pFill.setShader(null);
+                    int ga = (int) (95 + 85 * Math.sin(clock * 6f));
+                    pGlow.setAlpha(Math.max(0, Math.min(255, ga)));
+                    dstRect.set(b.cx - b.r * 1.48f, b.cy - b.r * 1.48f, b.cx + b.r * 1.48f, b.cy + b.r * 1.48f);
+                    c.drawBitmap(glowGoldBmp, null, dstRect, pGlow);
                 }
                 pFill.setColor(pressed ? 0xCC38BDF8 : b.colFill);
                 c.drawCircle(b.cx, b.cy, b.r, pFill);
@@ -1307,15 +1346,28 @@ public final class NativeGameView extends SurfaceView implements SurfaceHolder.C
         long lastNs = System.nanoTime();
         SurfaceHolder holder = getHolder();
         while (running) {
-            long now = System.nanoTime();
-            float dt = Math.min(0.045f, (now - lastNs) / 1_000_000_000f);
-            lastNs = now;
+            long frameStart = System.nanoTime();
+            float dt = Math.min(0.05f, (frameStart - lastNs) / 1_000_000_000f);
+            lastNs = frameStart;
+
+            // Smart Adaptive Thermal FPS:
+            // - Paused / Result Modal open: 10 FPS (lets CPU/GPU cool completely!)
+            // - Main Menu: 24 FPS (Freestyle sprite is 10 FPS — saves 60% power!)
+            // - Active Fight: User-selected 60 FPS (Mulus) or 40 FPS (Adem / Hemat Baterai)
+            boolean lowPowerState = paused || state == STATE_RESULT;
+            int desiredFps = lowPowerState ? 10 : (state == STATE_MENU ? 24 : Math.max(30, cfg.targetFps));
+            long frameBudgetMs = Math.max(14L, 1000L / desiredFps);
 
             step(dt);
 
             Canvas c = null;
             try {
-                c = holder.lockCanvas();
+                // CRITICAL THERMAL FIX: Use GPU Hardware-Accelerated Canvas on Android 8.0+ (API 26+)!
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    c = holder.lockHardwareCanvas();
+                } else {
+                    c = holder.lockCanvas();
+                }
                 if (c != null) renderFrame(c);
             } catch (Exception ignored) {
             } finally {
@@ -1324,9 +1376,10 @@ public final class NativeGameView extends SurfaceView implements SurfaceHolder.C
                 }
             }
 
-            long elapsedMs = (System.nanoTime() - now) / 1_000_000L;
-            if (elapsedMs < 15L) {
-                try { Thread.sleep(15L - elapsedMs); } catch (InterruptedException ignored) {}
+            long elapsedMs = (System.nanoTime() - frameStart) / 1_000_000L;
+            long sleepMs = frameBudgetMs - elapsedMs;
+            if (sleepMs > 1L) {
+                try { Thread.sleep(sleepMs); } catch (InterruptedException ignored) {}
             }
         }
     }

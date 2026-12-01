@@ -140,7 +140,12 @@ public final class AudioEngine {
 
     private void stopVoice() {
         if (voicePlayer != null) {
-            try { voicePlayer.stop(); voicePlayer.release(); } catch (Exception ignored) {}
+            try {
+                voicePlayer.setOnCompletionListener(null);
+                if (voicePlayer.isPlaying()) voicePlayer.stop();
+                voicePlayer.reset();
+                voicePlayer.release();
+            } catch (Exception ignored) {}
             voicePlayer = null;
         }
     }

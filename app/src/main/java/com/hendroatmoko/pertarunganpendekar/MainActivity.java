@@ -477,6 +477,11 @@ public final class MainActivity extends Activity implements NativeGameView.HostC
         visSec.addView(toggleRow("Partikel Percikan & Bara", cfg.highParticles, "TINGGI", "RENDAH", () -> { cfg.highParticles = !cfg.highParticles; cfg.save(this); showSettingsModal(inMatch); }));
         visSec.addView(toggleRow("Angka Damage Melayang", cfg.showFloats, "ON", "OFF", () -> { cfg.showFloats = !cfg.showFloats; cfg.save(this); showSettingsModal(inMatch); }));
         visSec.addView(toggleRow("Tombol Sentuh di Layar", cfg.showTouchPad, "TAMPIL", "SEMBUNYI", () -> { cfg.showTouchPad = !cfg.showTouchPad; cfg.save(this); gameView.rebuildControlsSoon(); showSettingsModal(inMatch); }));
+        visSec.addView(toggleRow("Mode Performa & Suhu HP", cfg.targetFps >= 55, "60 FPS MULUS", "40 FPS ADEM", () -> {
+            cfg.targetFps = cfg.targetFps >= 55 ? 40 : 60;
+            cfg.save(this);
+            showSettingsModal(inMatch);
+        }));
 
         // AI Difficulty row
         LinearLayout difRow = row(this);

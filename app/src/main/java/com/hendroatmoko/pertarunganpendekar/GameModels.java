@@ -260,6 +260,7 @@ public final class GameModels {
         public float bgmVol = 0.45f, sfxVol = 0.85f, voiceVol = 0.80f;
         public boolean shake = true, hitStopFx = true, highParticles = true, showFloats = true, showTouchPad = true;
         public String difficulty = "normal"; // easy | normal | hard
+        public int targetFps = 60; // 60 (Mulus) or 40 (Adem / Hemat Baterai)
 
         private static final String PREF = "pendekar_native_cfg_v2";
 
@@ -277,6 +278,7 @@ public final class GameModels {
             showFloats = p.getBoolean("showFloats", true);
             showTouchPad = p.getBoolean("showTouchPad", true);
             difficulty = p.getString("difficulty", "normal");
+            targetFps = p.getInt("targetFps", 60);
         }
 
         public void save(Context ctx) {
@@ -286,6 +288,7 @@ public final class GameModels {
                     .putBoolean("shake", shake).putBoolean("hitStopFx", hitStopFx)
                     .putBoolean("highParticles", highParticles).putBoolean("showFloats", showFloats)
                     .putBoolean("showTouchPad", showTouchPad).putString("difficulty", difficulty)
+                    .putInt("targetFps", targetFps)
                     .apply();
         }
 
@@ -294,6 +297,7 @@ public final class GameModels {
             bgmVol = 0.45f; sfxVol = 0.85f; voiceVol = 0.80f;
             shake = true; hitStopFx = true; highParticles = true; showFloats = true; showTouchPad = true;
             difficulty = "normal";
+            targetFps = 60;
             save(ctx);
         }
     }

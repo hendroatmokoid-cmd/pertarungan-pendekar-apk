@@ -7,13 +7,13 @@ import android.graphics.BitmapFactory;
 
 import java.io.InputStream;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.Map;
-import java.util.Set;
 
 /**
- * Native Bitmap loader with automatic memory-friendly hero caching.
- * Reads directly from assets/game/assets/... (100% compatible with existing GitHub bundles!).
+ * Memory-safe LRU Native Bitmap loader.
+ * Prevents mid-match hero eviction/re-decoding and keeps RAM footprint low & phone cool!
  */
 public final class AssetStore {
 
@@ -23,7 +23,8 @@ public final class AssetStore {
     private final Map<String, Bitmap> items = new HashMap<>();
     private final Map<String, Bitmap> effects = new HashMap<>();
     private final Map<String, Bitmap> heroSheets = new HashMap<>();
-    private final Set<String> loadedFolders = new HashSet<>();
+    private final LinkedHashSet<String> loadedFolders = new LinkedHashSet<>();
+    private String pinnedFolder1 = "tank", pinnedFolder2 = "";
     private Bitmap goldCoin;
 
     public AssetStore(Context ctx) {
@@ -49,18 +50,39 @@ public final class AssetStore {
             Bitmap b = decode(BASE + "effects/" + fx + ".png", 1);
             if (b != null) effects.put(fx, b);
         }
-        // Preload default preview hero freestyle
         ensureHeroLoaded("tank");
     }
 
+    /** Pin the 2 active fighting heroes so they are NEVER evicted during combat! */
+    public synchronized void pinActiveHeroes(String folder1, String folder2) {
+        this.pinnedFolder1 = folder1 != null ? folder1 : "";
+        this.pinnedFolder2 = folder2 != null ? folder2 : "";
+        if (!pinnedFolder1.isEmpty()) ensureHeroLoaded(pinnedFolder1);
+        if (!pinnedFolder2.isEmpty()) ensureHeroLoaded(pinnedFolder2);
+    }
+
     public synchronized void ensureHeroLoaded(String folder) {
-        if (loadedFolders.contains(folder)) return;
-        // Keep at most 3 hero folders in memory (~33 bitmaps) for silky smooth low-RAM Android performance
-        if (loadedFolders.size() >= 3) {
-            String drop = loadedFolders.iterator().next();
-            loadedFolders.remove(drop);
+        if (folder == null || folder.isEmpty()) return;
+        if (loadedFolders.contains(folder)) {
+            // Refresh LRU recency
+            loadedFolders.remove(folder);
+            loadedFolders.add(folder);
+            return;
+        }
+        // Evict oldest NON-pinned hero if > 2 folders loaded (keeps RAM super lean!)
+        while (loadedFolders.size() >= 2) {
+            String victim = null;
+            for (Iterator<String> it = loadedFolders.iterator(); it.hasNext(); ) {
+                String cand = it.next();
+                if (!cand.equals(pinnedFolder1) && !cand.equals(pinnedFolder2)) {
+                    victim = cand;
+                    break;
+                }
+            }
+            if (victim == null) break;
+            loadedFolders.remove(victim);
             for (String act : GameModels.ACTIONS) {
-                Bitmap old = heroSheets.remove(drop + "_" + act);
+                Bitmap old = heroSheets.remove(victim + "_" + act);
                 if (old != null && !old.isRecycled()) old.recycle();
             }
         }
